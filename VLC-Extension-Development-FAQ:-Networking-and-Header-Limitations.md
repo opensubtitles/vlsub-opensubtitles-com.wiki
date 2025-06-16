@@ -21,16 +21,65 @@ The HTTP access module implements a **rigid protocol state machine** that only s
 VLC extensions run in a **highly restricted sandbox environment** with severely limited networking capabilities:
 
 **Available functions**:
-- `vlc.stream()` for basic HTTP GET requests (no custom headers)
+- `vlc.stream()` for basic HTTP GET requests (no custom headers, **no POST support**)
 - `vlc.io` functions for file operations (added in VLC 3.0.2)
 - Limited access to VLC's internal modules through the global `vlc` table
 
-**Removed capabilities**: The critical **`vlc.net` module was removed in VLC 2.1.x** for security reasons, breaking many extensions that relied on network functions like `vlc.net.opendir()`.
+**Critical limitations of vlc.stream()**:
+- **No POST method support**: Only GET requests are possible
+- **No custom headers**: Cannot send Authorization, API keys, or other headers
+- **Performance issues**: Significantly slower than external tools like curl
+
+**Removed capabilities**: The critical **`vlc.net` module was removed in VLC 2.1.x** for security reasons, breaking many extensions that relied on network functions like `vlc.net.opendir()`. 
+
+**Legacy vlc.net.connect_tcp limitations** (for older VLC versions that still have it):
+- **No HTTPS support**: Only supports plain HTTP connections, making it unsuitable for modern secure APIs
+- **Same performance issues**: 10x slower than curl, just like `vlc.stream()`
+- **Security risks**: Transmits data in plain text, vulnerable to interception
 
 **Security boundaries**:
 - No direct socket access or custom network programming
 - All network operations must go through VLC's predefined protocols
 - Extensions cannot bypass VLC's access modules or implement custom networking logic
+
+## Performance and Method Limitations
+
+### Why is vlc.stream() significantly slower than curl?
+
+**Performance comparison**: `vlc.stream()` and legacy `vlc.net.connect_tcp()` functions are **approximately 10 times slower** than external curl commands, creating a significant performance bottleneck for extensions.
+
+**Technical reasons for poor performance**:
+
+1. **Single-threaded execution**: VLC extensions run in a single Lua thread without parallel processing
+2. **VLC's internal HTTP stack**: Uses VLC's media-optimized HTTP implementation, not designed for API calls
+3. **Lua interpreter overhead**: Additional processing layer between network calls and actual HTTP operations
+4. **Memory management**: Lua's garbage collection can cause delays during network operations
+5. **Protocol state machine**: VLC's rigid HTTP handling adds unnecessary overhead for simple API calls
+
+**Real-world impact**:
+- **API calls**: Simple JSON API requests that take 100ms with curl can take 1+ seconds with `vlc.stream()`
+- **Extension freezing**: Slow network operations can cause the entire VLC interface to become unresponsive
+- **User experience**: Noticeable delays when extensions need to fetch data or authenticate
+
+**Why curl is always preferred**: Despite the Windows terminal window issue, **curl remains the preferred and most tested solution** for VLC extension networking because:
+- **10x performance advantage**: Significantly faster than any VLC native function
+- **Full HTTP method support**: POST, PUT, DELETE, PATCH, etc.
+- **HTTPS support**: Secure connections that VLC's native functions cannot provide
+- **Custom headers**: Complete header control for authentication and API requirements
+- **Battle-tested**: Used by countless extensions and proven reliable across platforms
+
+### What HTTP methods are supported by VLC extensions?
+
+**Supported methods**: VLC extensions only support **HTTP GET** requests through `vlc.stream()`.
+
+**Unsupported methods**:
+- **POST**: Cannot send form data or JSON payloads
+- **PUT**: Cannot update resources
+- **DELETE**: Cannot delete resources
+- **PATCH**: Cannot perform partial updates
+- **HEAD**: Cannot perform metadata-only requests
+
+**Workaround implications**: Many modern APIs require POST requests for authentication, data submission, or security reasons. Extensions cannot interact with these APIs directly, forcing developers to use external tools or proxy solutions.
 
 ## Windows-Specific Issues
 
@@ -38,10 +87,21 @@ VLC extensions run in a **highly restricted sandbox environment** with severely 
 
 **The problem**: When VLC extensions call external curl commands on Windows using `os.execute()`, visible command prompt windows appear, creating a poor user experience.
 
+**The Windows curl dilemma**: This creates a **no-win situation** for Windows users:
+- **Fast curl with visible terminals**: Use curl for 10x performance improvement but show annoying command windows
+- **Slow vlc.stream() without terminals**: Use native VLC functions that are painfully slow and can freeze the interface
+
 **Technical causes**:
 1. **Windows path issues**: Windows paths require proper escaping and may conflict with PowerShell aliases
 2. **PowerShell curl alias**: Windows PowerShell aliases `curl` to `Invoke-WebRequest`, causing conflicts
 3. **Process execution**: `os.execute()` on Windows doesn't provide native window hiding capabilities
+4. **Windows process model**: Unlike Unix systems, Windows cannot easily hide child process windows from Lua
+
+**Attempted solutions that don't work**:
+- **`os.execute()` with redirection**: Still shows window briefly
+- **START /B command**: Not accessible from Lua's `os.execute()`
+- **PowerShell hidden execution**: Requires complex command line escaping
+- **VBScript wrappers**: Add complexity and security concerns
 
 **Workarounds for Windows curl issues**:
 
@@ -65,10 +125,41 @@ curl.exe -s -H "Authorization: Bearer token" "https://example.com/api" > output.
 3. **Firewall restrictions**: May block local proxy ports used in workarounds
 4. **Antivirus interference**: May flag proxy servers as suspicious
 5. **PowerShell execution policies**: May prevent script execution
+6. **Terminal window problem**: No clean way to hide curl command windows from extensions
+
+## Developer Trade-offs and Decision Points
+
+### Performance vs User Experience on Windows
+
+**The fundamental Windows dilemma**: Extension developers face an impossible choice on Windows systems:
+
+**Option 1: Use vlc.stream() (Clean but Slow)**
+- ✅ No visible terminal windows
+- ✅ Native VLC integration
+- ❌ 10x slower performance
+- ❌ Can freeze VLC interface
+- ❌ No POST method support
+- ❌ No custom headers
+- ❌ No HTTPS support in legacy vlc.net functions
+
+**Option 2: Use curl via os.execute() (Fast but Ugly) - RECOMMENDED**
+- ✅ 10x faster performance
+- ✅ Full HTTP method support
+- ✅ Custom headers support
+- ✅ HTTPS/TLS security
+- ✅ Battle-tested and reliable
+- ❌ Visible command prompt windows on Windows
+- ❌ Platform-specific code required
+
+**Developer recommendations**:
+1. **For simple GET requests**: Use `vlc.stream()` despite performance penalty
+2. **For POST/API interactions**: Use curl and warn Windows users about terminal windows
+3. **For production extensions**: Implement local proxy server as cleanest solution
+4. **For personal use**: Accept curl terminal windows as necessary evil
 
 ## Workarounds and Alternative Solutions
 
-### What are the most effective workarounds for custom headers?
+### What are the most effective workarounds for custom headers and POST methods?
 
 **1. Local HTTP Proxy Approach (Most Effective)**
 
@@ -122,7 +213,7 @@ Create XSPF playlist files with embedded HTTP options:
 </playlist>
 ```
 
-**Limitations**: Only supports User-Agent and Referrer headers.
+**Limitations**: Only supports User-Agent and Referrer headers, no POST methods.
 
 **3. yt-dlp Integration**
 
@@ -199,6 +290,8 @@ VLC's extension limitations reflect **deliberate architectural and security desi
 
 ## Conclusion
 
-VLC extension development limitations around custom HTTP headers and networking are **fundamental architectural constraints**, not bugs to be fixed. These restrictions prioritize security and stability over extensibility, reflecting VLC's mature approach to media player security.
+VLC extension development limitations around custom HTTP headers, POST methods, and networking performance are **fundamental architectural constraints**, not bugs to be fixed. These restrictions prioritize security and stability over extensibility, reflecting VLC's mature approach to media player security.
 
-**For developers**: Accept these limitations as design constraints and implement solutions using local proxies, external tools, or native VLC plugin development. The workarounds documented here represent the current best practices for working within VLC's security model while achieving custom networking functionality.
+**The Windows terminal window problem** represents a particularly frustrating limitation where developers must choose between performance and user experience, with no clean solution available within VLC's extension framework.
+
+**For developers**: Accept these limitations as design constraints and implement solutions using local proxies, external tools, or native VLC plugin development. The workarounds documented here represent the current best practices for working within VLC's security model while achieving custom networking functionality. On Windows, be prepared to make difficult trade-offs between performance and user experience.
